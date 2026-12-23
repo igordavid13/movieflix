@@ -2,6 +2,7 @@
 
 Aplicação para cadastrar filmes, usuários e avaliações e analisar esses dados.
 Use somente dados fictícios de usuários e avaliações.
+Consultar resultados na pasta PRINTS_RESULTADO
 
 ## Como o projeto funciona
 
@@ -182,14 +183,14 @@ novamente a extração e a carga para que elas apareçam nas análises.
 
 ## API e consultas ao banco
 
-| Método | Endpoint | Operação |
-|---|---|---|
-| POST / GET | `/filmes` | Cadastrar / listar filmes |
-| GET | `/filmes/{id}` | Buscar filme |
-| GET | `/filmes/{id}/avaliacoes` | Listar avaliações de um filme |
-| POST / GET | `/usuarios` | Cadastrar / listar usuários |
-| POST / GET | `/avaliacoes` | Cadastrar / listar avaliações |
-| GET | `/q/health/ready` | Verificar prontidão |
+| Método     | Endpoint                  | Operação                      |
+| ---------- | ------------------------- | ----------------------------- |
+| POST / GET | `/filmes`                 | Cadastrar / listar filmes     |
+| GET        | `/filmes/{id}`            | Buscar filme                  |
+| GET        | `/filmes/{id}/avaliacoes` | Listar avaliações de um filme |
+| POST / GET | `/usuarios`               | Cadastrar / listar usuários   |
+| POST / GET | `/avaliacoes`             | Cadastrar / listar avaliações |
+| GET        | `/q/health/ready`         | Verificar prontidão           |
 
 Após executar a seed, por exemplo:
 
