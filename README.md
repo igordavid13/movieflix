@@ -1,93 +1,264 @@
 # MovieFlix Analytics
 
-Aplicacao de cadastro de filmes, usuarios e avaliacoes, com backend Quarkus 3 e Java 21.
-Os dados de usuarios e avaliacoes devem ser ficticios.
+Aplicação para cadastrar filmes, usuários e avaliações e analisar esses dados.
+Use somente dados fictícios de usuários e avaliações.
 
-## Backend
+## Como o projeto funciona
 
-Para executar os testes com H2 em memoria, sem PostgreSQL ou Docker:
-
-```powershell
-cd backend
-mvn clean verify
+```text
+Cliente → Nginx :80 → API Quarkus :8080 → PostgreSQL :5432
+                                            └─ schema app
+app → extração → CSVs no Data Lake → limpeza e carga → schema dw → views no schema mart
 ```
 
-Para executar a API em desenvolvimento, configure um PostgreSQL local com banco,
-usuario e senha `movieflix`, crie o schema `app` e execute `mvn quarkus:dev`
-no diretorio `backend`. As configuracoes de conexao podem ser sobrescritas por
-variaveis de ambiente do Quarkus.
+- **API:** cadastra e consulta filmes, usuários e avaliações no schema `app`.
+- **Data Lake:** armazena o catálogo `movies.csv` e os CSVs extraídos da aplicação.
+- **Data Warehouse (`dw`):** reúne dimensões de filmes e usuários e fatos de
+  avaliações para análise.
+- **Data Mart (`mart`):** contém views para consultar os dados do DW.
 
-Endpoints disponiveis: `POST` e `GET /filmes`, `GET /filmes/{id}`,
-`GET /filmes/{id}/avaliacoes`, `POST` e `GET /usuarios`, `POST` e
-`GET /avaliacoes`, e `GET /q/health/ready`.
+O backend usa Java 21, Quarkus 3, Jakarta REST e Hibernate ORM/Panache. O banco
+é PostgreSQL 16; os scripts de dados usam Python, pandas e SQLAlchemy.
 
-## Dados ficticios de desenvolvimento
+## Pré-requisitos
 
-O arquivo [data/seed_app.sql](data/seed_app.sql) insere 30 filmes, 30 usuarios
-e 90 avaliacoes ficticias nas tabelas `app`. Execute-o manualmente somente em
-bancos de desenvolvimento, depois de iniciar o backend e criar as tabelas.
-Ele nao apaga dados nem preenche o DW. Execucoes repetidas nao duplicam registros
-identicos da carga; registros alterados podem ser inseridos novamente.
+- Docker com Docker Compose, iniciado.
+- Python 3.12, `pip` e suporte a ambientes virtuais para executar o pipeline de
+  dados no computador.
+- `curl` para os exemplos de API.
+- Java 21 e Maven apenas para compilar ou testar o backend fora do Docker.
 
-Com os servicos do Docker Compose iniciados, na raiz do projeto no Ubuntu:
+Os comandos abaixo são para **Ubuntu/Bash**, a partir da raiz do projeto, salvo
+indicação em contrário. Se seu usuário precisar de `sudo` para acessar o Docker,
+adicione-o antes dos comandos `docker`. No Windows, veja também o
+[README do backend](backend/README.md).
+
+## Passo 1 — Configurar o ambiente
+
+Na pasta que contém `docker-compose.yml`, crie o arquivo local de configuração:
 
 ```bash
-sudo docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < data/seed_app.sql
+cp -n .env.example .env
+nano .env
 ```
 
-Omitir `sudo` se seu usuario tiver permissao para usar o Docker.
+Ajuste, se necessário, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` e
+`DOCKERHUB_USERNAME`. Este último compõe o nome da imagem local; use um nome
+válido em letras minúsculas. **Não coloque token do Docker Hub nesse arquivo nem
+versione credenciais reais.** `cp -n` preserva um `.env` já existente.
 
-### Catalogo e seed pela API
+As portas **80** e **5432** precisam estar disponíveis. Se criou anteriormente
+um contêiner PostgreSQL avulso chamado `movieflix-postgres`, pare-o para liberar
+a porta, se estiver em uso:
 
-A seed [data/etl/seed_api.py](data/etl/seed_api.py) usa o catalogo
-[data/lake/movies.csv](data/lake/movies.csv), incluindo linhas invalidas e
-duplicadas para demonstrar a limpeza. Ela exige uma API disponivel e um banco
-recem-criado, sem filmes, usuarios ou avaliacoes. Nao execute a carga SQL acima
-antes desta seed. Nenhum dado e apagado automaticamente.
+```bash
+docker stop movieflix-postgres
+```
 
-No Ubuntu, com Python 3 e o ambiente Compose em execucao:
+O banco do Compose usa outro volume: dados do contêiner avulso não são copiados
+automaticamente.
+
+## Passo 2 — Iniciar aplicação e banco
+
+```bash
+docker compose up --build -d
+docker compose ps
+docker compose logs -f backend
+```
+
+O Compose cria os contêineres PostgreSQL, backend e Nginx. Na primeira
+inicialização de um **volume vazio**, o PostgreSQL executa os scripts de
+`data/warehouse`, criando os schemas e as tabelas `dw`; o Hibernate cria as
+tabelas `app` quando o backend inicia. Em um volume já existente, esses scripts
+de inicialização não são reaplicados automaticamente.
+
+Aguarde o backend iniciar e pressione `Ctrl+C` para sair dos logs. Confira a
+prontidão:
+
+```bash
+curl -fsS http://localhost/q/health/ready
+```
+
+A resposta deve conter `"status":"UP"`. O Nginx recebe a chamada na porta 80;
+a porta 8080 do backend permanece interna à rede do Compose.
+
+## Passo 3 — Preparar Python
+
+Na raiz do projeto:
 
 ```bash
 cd data/etl
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+```
+
+Os próximos comandos Python devem ser executados nessa pasta, com o ambiente
+virtual ativado. Para sair dele ao terminar, use `deactivate`.
+
+Os scripts Python leem `API_URL` e `DW_URL` de **variáveis de ambiente do
+terminal**, não carregam o `.env` automaticamente. Os padrões correspondem à
+configuração local de exemplo. Se você alterou as credenciais ou os endereços,
+configure-os no terminal antes de executar os scripts:
+
+```bash
+export API_URL='http://localhost'
+export DW_URL='postgresql+psycopg2://movieflix:movieflix@localhost:5432/movieflix'
+```
+
+Substitua os valores pelos da sua instalação. Caracteres especiais em usuário
+ou senha precisam ser codificados na URL; evite expor credenciais reais no
+histórico do terminal.
+
+## Passo 4 — Popular a aplicação pela API
+
+A seed exige banco **recém-criado**, sem filmes, usuários ou avaliações, e IDs
+de filmes começando em 1. Não cadastre dados manualmente antes dela.
+
+```bash
 python seed_api.py
 ```
 
-O endereco padrao e `http://localhost`; defina `API_URL` para usar outro.
-O script cria 10 usuarios e 60 avaliacoes e avisa se o ID gerado de um filme
-divergir do ID do catalogo. Uma falha durante a carga pode deixar registros
-parciais no banco.
+O script limpa o catálogo, cadastra 25 filmes, 10 usuários e 60 avaliações
+fictícias pela API e avisa se um ID gerado divergir do ID do catálogo. Para o
+ETL relacionar corretamente avaliações e filmes, os IDs devem coincidir. Se a
+seed falhar durante a execução, registros já criados permanecem no banco; ela
+não é uma transação única nem deve ser executada novamente em banco preenchido.
 
-### Extracao e carga do Data Warehouse
+**Atenção:** `docker compose down -v` apaga o volume do Compose e **todos os
+dados** nele armazenados. Só use esse comando se realmente quiser recriar o banco;
+não é necessário para uma primeira execução com volume novo.
 
-Com as dependencias Python instaladas e o PostgreSQL acessivel, execute a partir
-de `data/etl`:
+## Passo 5 — Extrair os dados para o Data Lake
+
+Ainda em `data/etl`:
 
 ```bash
 python extrair_app.py
+```
+
+O script lê `app.usuario` e `app.avaliacao` e gera, respectivamente,
+`data/lake/users.csv` e `data/lake/ratings.csv`. O catálogo `movies.csv` não é
+alterado. Os arquivos gerados contêm dados de usuários; mantenha-os fora do Git.
+
+## Passo 6 — Limpar e carregar o DW
+
+Ainda em `data/etl`:
+
+```bash
 python carregar_dw.py
 ```
 
-`DW_URL` configura a conexao; o padrao local e
-`postgresql+psycopg2://movieflix:movieflix@localhost:5432/movieflix`.
-A extracao gera `data/lake/users.csv` e `data/lake/ratings.csv`; o catalogo
-`movies.csv` nao e alterado. A carga limpa os CSVs e **substitui todos os dados**
-das tres tabelas `dw` em uma transacao. Use apenas o banco de destino pretendido.
-Para um mesmo usuario e filme, o DW conserva somente a avaliacao mais recente;
-em empate, a de maior ID. O script apresenta as quantidades e os descartes.
+O script lê os três CSVs do Lake, remove registros inválidos, cria década e
+faixa etária e carrega `dw.dim_filme`, `dw.dim_usuario` e `dw.fato_avaliacao`.
+Para cada par usuário/filme, mantém a avaliação mais recente; em empate, usa o
+maior ID. Ao final, informa linhas lidas, descartadas e carregadas.
 
-### Views analiticas
+**A carga substitui todos os dados dessas três tabelas do DW**, em uma única
+transação. Confira `DW_URL` antes de executá-la e use apenas o banco de destino
+pretendido. Executar novamente com os mesmos CSVs produz a mesma carga.
 
-Aplique [data/mart/03_mart_views.sql](data/mart/03_mart_views.sql) apos criar os
-schemas e as tabelas do DW. Na raiz do projeto, no Ubuntu:
+## Passo 7 — Criar e consultar as views
+
+Volte à raiz do projeto e aplique o SQL:
 
 ```bash
-sudo docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < data/mart/03_mart_views.sql
+cd ../..
+docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < data/mart/03_mart_views.sql
 ```
 
-Consulte, por exemplo, `SELECT * FROM mart.ranking_filmes;`. As views refletem
-os dados atualmente carregados no DW; execute o ETL novamente para atualiza-los.
+Consulte as cinco views:
 
-Veja [a especificacao](README_PROJETO_FINAL_revisado.md).
+```bash
+docker compose exec postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM mart.media_por_genero;"'
+docker compose exec postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM mart.ranking_filmes;"'
+docker compose exec postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM mart.avaliacoes_por_pais;"'
+docker compose exec postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM mart.genero_por_faixa_etaria;"'
+docker compose exec postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM mart.media_por_decada;"'
+```
+
+As views mostram o conteúdo atual do DW. Após novas avaliações, execute
+novamente a extração e a carga para que elas apareçam nas análises.
+
+## API e consultas ao banco
+
+| Método | Endpoint | Operação |
+|---|---|---|
+| POST / GET | `/filmes` | Cadastrar / listar filmes |
+| GET | `/filmes/{id}` | Buscar filme |
+| GET | `/filmes/{id}/avaliacoes` | Listar avaliações de um filme |
+| POST / GET | `/usuarios` | Cadastrar / listar usuários |
+| POST / GET | `/avaliacoes` | Cadastrar / listar avaliações |
+| GET | `/q/health/ready` | Verificar prontidão |
+
+Após executar a seed, por exemplo:
+
+```bash
+curl -fsS http://localhost/filmes
+curl -fsS http://localhost/usuarios
+curl -fsS http://localhost/avaliacoes
+```
+
+Os corpos JSON e exemplos de cadastro estão no
+[README do backend](backend/README.md).
+
+Para abrir o terminal PostgreSQL:
+
+```bash
+docker compose exec postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+Dentro do `psql`, use `\dt app.*`, `\dt dw.*` ou
+`SELECT * FROM mart.media_por_genero;`. Saia com `\q`.
+
+## Testes
+
+Para testar o backend fora do Docker, com Java 21 e Maven:
+
+```bash
+cd backend
+java -version
+mvn -version
+mvn clean verify
+cd ..
+```
+
+Confirme que `mvn -version` mostra Java 21. Os testes usam H2 em memória.
+Para executar os testes dos scripts de dados, com o ambiente virtual ativado:
+
+```bash
+python -m unittest discover -s data/etl/tests -v
+```
+
+## CI/CD
+
+Um Pull Request para `main` executa o CI e o check `build-test`. Um push na
+`main` dispara o CD: testes, build, smoke test com Compose e publicação da
+imagem no Docker Hub com tags `latest` e o SHA do commit.
+
+No GitHub, configure em **Settings → Secrets and variables → Actions → Secrets**
+os secrets `DOCKERHUB_USERNAME` e `DOCKERHUB_TOKEN`. O token precisa de permissão
+de leitura e escrita no repositório de imagens. A imagem publicada fica em
+`https://hub.docker.com/r/<usuario>/movieflix`. A proteção da branch e a
+configuração dos secrets são feitas manualmente no GitHub.
+
+## Parar, reiniciar e diagnosticar
+
+Na raiz do projeto:
+
+```bash
+docker compose ps
+docker compose logs backend
+docker compose logs postgres
+docker compose down
+docker compose up -d
+```
+
+`down` mantém o volume e os dados. Se a API retornar `502`, aguarde a
+inicialização e confira os logs. Se o schema `dw` estiver ausente em um volume
+antigo, verifique a inicialização do banco: os scripts automáticos só rodam em
+volume novo. Uma carga de seed com IDs divergentes indica que o banco não estava
+recém-criado; confira os dados antes de continuar o ETL.
+
+Consulte a [especificação do projeto](README_PROJETO_FINAL_revisado.md) para
+mais detalhes.
