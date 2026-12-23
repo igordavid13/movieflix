@@ -1,0 +1,10 @@
+.env
+backend/target/
+.idea/
+.vscode/
+*.iml
+data/etl/.venv/
+__pycache__/
+data/lake/users.csv
+data/lake/ratings.csv
+backend/mqjms.log.*
